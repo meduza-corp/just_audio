@@ -451,6 +451,90 @@ void runTests() {
     await player.dispose();
   });
 
+  test('direct URLs do not start the proxy', () async {
+    final bind = ProxyBind();
+    await IOOverrides.runWithIOOverrides(() async {
+      final player = AudioPlayer();
+      addTearDown(player.dispose);
+      await player.setUrl('https://example.com/music.mp3');
+      expect(bind.attempts, 0);
+    }, bind);
+  });
+
+  test('concurrent loads share one proxy until disposal', () async {
+    final bind = ProxyBind()..hold = true;
+    await IOOverrides.runWithIOOverrides(() async {
+      final player = AudioPlayer();
+      addTearDown(player.dispose);
+      final first = expectLater(player.setAudioSource(TestStreamAudioSource()),
+          throwsA(isA<PlayerInterruptedException>()));
+      await bind.entered.future;
+      final second = player.setAudioSource(TestStreamAudioSource());
+      await pumpEventQueue();
+      bind.release.complete();
+      await first;
+      await second;
+      final uri = Uri.parse(player.icyMetadata!.info!.url!);
+      await player.stop();
+      await player.load();
+      expect(bind.attempts, 1);
+      expect(Uri.parse(player.icyMetadata!.info!.url!).port, uri.port);
+      await player.dispose();
+      await expectLater(
+          Socket.connect(uri.host, uri.port), throwsA(isA<SocketException>()));
+    }, bind);
+  });
+
+  test('proxy retries after a failed bind', () async {
+    final bind = ProxyBind()..fail = true;
+    await IOOverrides.runWithIOOverrides(() async {
+      final player = AudioPlayer();
+      addTearDown(player.dispose);
+      await expectLater(player.setAudioSource(TestStreamAudioSource()),
+          throwsA(isA<SocketException>()));
+      await player.setAudioSource(TestStreamAudioSource());
+      expect(bind.attempts, 2);
+      expect(player.processingState, ProcessingState.ready);
+    }, bind);
+  });
+
+  test('dispose closes a proxy that is still starting', () async {
+    final bind = ProxyBind()..hold = true;
+    await IOOverrides.runWithIOOverrides(() async {
+      final player = AudioPlayer();
+      final load = expectLater(player.setAudioSource(TestStreamAudioSource()),
+          throwsA(isA<PlayerInterruptedException>()));
+      await bind.entered.future;
+      final dispose = player.dispose();
+      await pumpEventQueue();
+      bind.release.complete();
+      await dispose;
+      await load;
+      await expectLater(Socket.connect(InternetAddress.loopbackIPv4, bind.port),
+          throwsA(isA<SocketException>()));
+    }, bind);
+  });
+
+  test('unknown proxy URLs return 404 without interrupting a stream', () async {
+    final player = AudioPlayer();
+    addTearDown(player.dispose);
+    await player.setAudioSource(TestStreamAudioSource());
+    final uri = Uri.parse(player.icyMetadata!.info!.url!);
+    final client = HttpClient();
+    addTearDown(() => client.close(force: true));
+    for (final unknown in [uri.resolve('/'), uri.replace(query: 'invalid')]) {
+      final response = await (await client.getUrl(unknown)).close();
+      expect(response.statusCode, HttpStatus.notFound);
+      await response.drain<void>();
+    }
+    final request = await client.getUrl(uri);
+    request.headers.set(HttpHeaders.rangeHeader, 'bytes=2-5');
+    final response = await request.close();
+    expect(response.statusCode, HttpStatus.partialContent);
+    expect(await response.expand((chunk) => chunk).toList(),
+        byteRangeData.sublist(2, 6));
+  });
+
   test('proxy', () async {
     final server = MockWebServer();
     await server.start();
@@ -2152,6 +2236,30 @@ class MockLoadRequest {
 }
 
 final byteRangeData = List.generate(200, (i) => i);
+
+final class ProxyBind extends IOOverrides {
+  final entered = Completer<void>();
+  final release = Completer<void>();
+  int attempts = 0;
+  bool hold = false;
+  bool fail = false;
+  late int port;
+
+  @override
+  Future<ServerSocket> serverSocketBind(dynamic address, int port,
+      {int backlog = 0, bool v6Only = false, bool shared = false}) async {
+    attempts++;
+    if (attempts == 1) {
+      entered.complete();
+      if (hold) await release.future;
+      if (fail) throw const SocketException('Bind failed');
+    }
+    final socket = await super.serverSocketBind(address, port,
+        backlog: backlog, v6Only: v6Only, shared: shared);
+    this.port = socket.port;
+    return socket;
+  }
+}
 
 class TestStreamAudioSource extends StreamAudioSource {
   TestStreamAudioSource({dynamic tag}) : super(tag: tag);

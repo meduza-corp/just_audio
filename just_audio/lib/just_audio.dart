@@ -1002,7 +1002,6 @@ class AudioPlayer {
     }
 
     try {
-      await _proxy.start();
       if (_active) {
         await source._onLoad();
         checkInterruption();
@@ -1419,12 +1418,12 @@ class AudioPlayer {
         await _disposePlatform(_idlePlatform!);
         _idlePlatform = null;
       }
+      await _proxy.dispose();
       _playlist.children.clear();
       for (var s in _audioSources.values) {
         s._dispose();
       }
       _audioSources.clear();
-      _proxy.stop();
       await _playerDataSubscription?.cancel();
       await _playbackEventSubscription?.cancel();
       await _androidAudioAttributesSubscription?.cancel();
@@ -2462,18 +2461,16 @@ class AndroidExtractorOptions {
 
 /// A local proxy HTTP server for making remote GET requests with headers.
 class _ProxyHttpServer {
-  late HttpServer _server;
-  bool _running = false;
+  HttpServer? _server;
+  Future<void>? _starting;
+  bool _disposed = false;
 
   /// Maps request keys to [_ProxyHandler]s.
   final Map<String, _ProxyHandler> _handlerMap = {};
 
-  /// The port this server is bound to on localhost. This is set only after
-  /// [start] has completed.
-  int get port => _server.port;
+  int get port =>
+      _server?.port ?? (throw PlayerInterruptedException('Proxy stopped'));
 
-  /// Registers a [UriAudioSource] to be served through this proxy. This may be
-  /// called only after [start] has completed.
   Uri addUriAudioSource(UriAudioSource source) {
     final uri = source.uri;
     final headers = <String, String>{};
@@ -2493,8 +2490,6 @@ class _ProxyHttpServer {
     );
   }
 
-  /// Registers a [StreamAudioSource] to be served through this proxy. This may
-  /// be called only after [start] has completed.
   Uri addStreamAudioSource(StreamAudioSource source) {
     final uri = _sourceUri(source);
     final path = _requestKey(uri);
@@ -2511,34 +2506,44 @@ class _ProxyHttpServer {
   /// but differ in other respects such as the port or headers.
   String _requestKey(Uri uri) => '${uri.path}?${uri.query}';
 
-  /// Starts the server if it is not already running.
-  Future<dynamic> ensureRunning() async {
-    if (_running) return;
-    return await start();
+  Future<void> ensureRunning() async {
+    if (!_disposed && _server == null) {
+      await (_starting ??= _start().whenComplete(() => _starting = null));
+    }
+    if (_disposed) {
+      throw PlayerInterruptedException('Player disposed');
+    }
   }
 
-  /// Starts the server.
-  Future<dynamic> start() async {
-    _running = true;
-    _server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
-    _server.listen((request) async {
-      if (request.method == 'GET') {
-        final uriPath = _requestKey(request.uri);
-        final handler = _handlerMap[uriPath]!;
-        handler(this, request);
+  Future<void> _start() async {
+    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    _server = server;
+    server.listen((request) async {
+      if (request.method != 'GET') return;
+      final handler = _handlerMap[_requestKey(request.uri)];
+      if (handler == null) {
+        request.response.statusCode = HttpStatus.notFound;
+        await request.response.close();
+        return;
       }
+      handler(this, request);
     }, onDone: () {
-      _running = false;
-    }, onError: (Object e, StackTrace st) {
-      _running = false;
-    });
+      if (_server == server) _server = null;
+    }, onError: (Object error) {
+      if (_server == server) _server = null;
+      server.close(force: true);
+    }, cancelOnError: true);
   }
 
-  /// Stops the server
-  Future<dynamic> stop() async {
-    if (!_running) return;
-    _running = false;
-    return await _server.close();
+  Future<void> dispose() async {
+    _disposed = true;
+    _handlerMap.clear();
+    try {
+      await _starting;
+    } on SocketException {
+      return;
+    }
+    await _server?.close(force: true);
   }
 }
 
@@ -2750,8 +2755,9 @@ abstract class UriAudioSource extends IndexedAudioSource {
         !kIsWeb &&
         _player!._useProxyForRequestHeaders &&
         (headers != null || _player!._userAgent != null)) {
-      await _player!._proxy.ensureRunning();
-      _overrideUri = _player!._proxy.addUriAudioSource(this);
+      final proxy = _player!._proxy;
+      await proxy.ensureRunning();
+      _overrideUri = proxy.addUriAudioSource(this);
     }
   }
 
@@ -3312,8 +3318,9 @@ abstract class StreamAudioSource extends IndexedAudioSource {
       _uri ??= _encodeDataUrl(await base64.encoder.bind(response.stream).join(),
           response.contentType);
     } else {
-      await _player!._proxy.ensureRunning();
-      _uri = _player!._proxy.addStreamAudioSource(this);
+      final proxy = _player!._proxy;
+      await proxy.ensureRunning();
+      _uri = proxy.addStreamAudioSource(this);
     }
   }
 
