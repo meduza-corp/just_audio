@@ -1003,6 +1003,7 @@ class AudioPlayer {
 
     try {
       if (_active) {
+        unawaited(_proxy.closeListener());
         await source._onLoad();
         checkInterruption();
       }
@@ -2506,6 +2507,17 @@ class _ProxyHttpServer {
   /// but differ in other respects such as the port or headers.
   String _requestKey(Uri uri) => '${uri.path}?${uri.query}';
 
+  Future<void> closeListener() async {
+    final previous = _server;
+    if (previous == null) return;
+    _server = null;
+    try {
+      await previous.close();
+    } on SocketException catch (error) {
+      debugPrint('Failed to close the audio proxy: $error');
+    }
+  }
+
   Future<void> ensureRunning() async {
     if (!_disposed && _server == null) {
       await (_starting ??= _start().whenComplete(() => _starting = null));
@@ -2517,6 +2529,7 @@ class _ProxyHttpServer {
 
   Future<void> _start() async {
     final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    _handlerMap.clear();
     _server = server;
     server.listen((request) async {
       if (request.method != 'GET') return;
@@ -2965,7 +2978,7 @@ class ConcatenatingAudioSource extends AudioSource {
   @override
   Future<void> _onLoad() async {
     await super._onLoad();
-    for (var source in children) {
+    for (final source in List.of(children, growable: false)) {
       await source._onLoad();
     }
   }

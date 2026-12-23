@@ -461,29 +461,112 @@ void runTests() {
     }, bind);
   });
 
-  test('concurrent loads share one proxy until disposal', () async {
-    final bind = ProxyBind()..hold = true;
+  Uri proxyUri(AudioPlayer player) => Uri.parse(player.icyMetadata!.info!.url!);
+
+  Future<void> checkRange(Uri uri) async {
+    final client = HttpClient();
+    try {
+      final request = await client.getUrl(uri);
+      request.headers.set(HttpHeaders.rangeHeader, 'bytes=2-5');
+      final response = await request.close();
+      expect(response.statusCode, HttpStatus.partialContent);
+      expect(await response.expand((chunk) => chunk).toList(),
+          byteRangeData.sublist(2, 6));
+    } finally {
+      client.close(force: true);
+    }
+  }
+
+  test('a new load replaces the proxy and releases old ports', () async {
+    final bind = ProxyBind();
     await IOOverrides.runWithIOOverrides(() async {
       final player = AudioPlayer();
       addTearDown(player.dispose);
-      final first = expectLater(player.setAudioSource(TestStreamAudioSource()),
-          throwsA(isA<PlayerInterruptedException>()));
-      await bind.entered.future;
-      final second = player.setAudioSource(TestStreamAudioSource());
+      await player.setAudioSource(TestStreamAudioSource());
+      final first = proxyUri(player);
+      await checkRange(first);
+      final playing = player.play();
       await pumpEventQueue();
-      bind.release.complete();
-      await first;
-      await second;
-      final uri = Uri.parse(player.icyMetadata!.info!.url!);
-      await player.stop();
-      await player.load();
-      expect(bind.attempts, 1);
-      expect(Uri.parse(player.icyMetadata!.info!.url!).port, uri.port);
-      await player.dispose();
-      await expectLater(
-          Socket.connect(uri.host, uri.port), throwsA(isA<SocketException>()));
+      await player.pause();
+      await playing;
+      await player.setAudioSource(TestStreamAudioSource());
+      final next = proxyUri(player);
+      await checkRange(next);
+      expect(await bind.openPorts(), {next.port});
+      final client = HttpClient();
+      addTearDown(() => client.close(force: true));
+      final stale = await client.getUrl(next.replace(path: first.path));
+      final response = await stale.close();
+      await response.drain<void>();
+      expect(response.statusCode, HttpStatus.notFound);
+      await player.setFilePath('/tmp/episode.mp3');
+      expect(await bind.openPorts(), isEmpty);
     }, bind);
   });
+
+  for (final stopDuringBind in [false, true]) {
+    final scenario = stopDuringBind ? 'interrupted start' : 'normal start';
+    test('recover a lost proxy after $scenario without onDone', () async {
+      final bind = ProxyBind()..hold = stopDuringBind;
+      await IOOverrides.runWithIOOverrides(() async {
+        final player = AudioPlayer();
+        addTearDown(player.dispose);
+        final load = player.setAudioSource(TestStreamAudioSource());
+        if (stopDuringBind) {
+          final interrupted =
+              expectLater(load, throwsA(isA<PlayerInterruptedException>()));
+          await bind.entered.future;
+          await player.stop();
+          bind.release.complete();
+          await interrupted;
+        } else {
+          await load;
+        }
+        final lost = bind.listener;
+        lost.pause();
+        try {
+          await lost.close();
+          await player.load();
+          await checkRange(proxyUri(player));
+        } finally {
+          lost.resume();
+        }
+        await pumpEventQueue();
+        await checkRange(proxyUri(player));
+        expect(await bind.openPorts(), {proxyUri(player).port});
+      }, bind);
+    });
+  }
+
+  for (final size in [0, 1, 2]) {
+    test('replace a pending source with $size items', () async {
+      final bind = ProxyBind()..hold = true;
+      await IOOverrides.runWithIOOverrides(() async {
+        final player = AudioPlayer();
+        addTearDown(player.dispose);
+        final first = expectLater(
+            player.setAudioSource(TestStreamAudioSource()),
+            throwsA(isA<PlayerInterruptedException>()));
+        await bind.entered.future;
+        final second = player.setAudioSources(
+            List.generate(size, (_) => TestStreamAudioSource()));
+        await pumpEventQueue();
+        bind.release.complete();
+        await first;
+        await second;
+        expect(player.sequence, hasLength(size));
+        if (size > 0) {
+          await checkRange(proxyUri(player));
+          await player.stop();
+          await player.load();
+          await checkRange(proxyUri(player));
+          expect(await bind.openPorts(), {proxyUri(player).port});
+        }
+        await player.dispose();
+        expect(await bind.openPorts(), isEmpty);
+      }, bind);
+    });
+  }
 
   test('proxy retries after a failed bind', () async {
     final bind = ProxyBind()..fail = true;
@@ -493,7 +576,8 @@ void runTests() {
       await expectLater(player.setAudioSource(TestStreamAudioSource()),
           throwsA(isA<SocketException>()));
       await player.setAudioSource(TestStreamAudioSource());
-      expect(bind.attempts, 2);
+      await checkRange(proxyUri(player));
+      expect(await bind.openPorts(), {proxyUri(player).port});
       expect(player.processingState, ProcessingState.ready);
     }, bind);
   });
@@ -510,8 +594,7 @@ void runTests() {
       bind.release.complete();
       await dispose;
       await load;
-      await expectLater(Socket.connect(InternetAddress.loopbackIPv4, bind.port),
-          throwsA(isA<SocketException>()));
+      expect(await bind.openPorts(), isEmpty);
     }, bind);
   });
 
@@ -527,12 +610,7 @@ void runTests() {
       expect(response.statusCode, HttpStatus.notFound);
       await response.drain<void>();
     }
-    final request = await client.getUrl(uri);
-    request.headers.set(HttpHeaders.rangeHeader, 'bytes=2-5');
-    final response = await request.close();
-    expect(response.statusCode, HttpStatus.partialContent);
-    expect(await response.expand((chunk) => chunk).toList(),
-        byteRangeData.sublist(2, 6));
+    await checkRange(uri);
   });
 
   test('proxy', () async {
@@ -1953,7 +2031,7 @@ class MockAudioPlayer extends AudioPlayerPlatform {
       final uri = Uri.parse(audioSource.uri);
       if (uri.path.contains('abort')) {
         throw _sendError(415, 'Failed to load URL');
-      } else if (uri.path.contains('404')) {
+      } else if (uri.path == '/404.mp3') {
         throw _sendError(404, 'Not found: ${audioSource.uri}');
       } else if (uri.path.contains('error')) {
         throw _sendError(500, 'Unknown error');
@@ -2243,7 +2321,22 @@ final class ProxyBind extends IOOverrides {
   int attempts = 0;
   bool hold = false;
   bool fail = false;
-  late int port;
+  final _ports = <int>{};
+  late ProxyListener listener;
+
+  Future<Set<int>> openPorts() async {
+    final active = <int>{};
+    for (final port in _ports) {
+      try {
+        final socket = await Socket.connect(InternetAddress.loopbackIPv4, port);
+        socket.destroy();
+        active.add(port);
+      } on SocketException {
+        continue;
+      }
+    }
+    return active;
+  }
 
   @override
   Future<ServerSocket> serverSocketBind(dynamic address, int port,
@@ -2256,8 +2349,34 @@ final class ProxyBind extends IOOverrides {
     }
     final socket = await super.serverSocketBind(address, port,
         backlog: backlog, v6Only: v6Only, shared: shared);
-    this.port = socket.port;
-    return socket;
+    _ports.add(socket.port);
+    return listener = ProxyListener(socket);
+  }
+}
+
+class ProxyListener extends Stream<Socket> implements ServerSocket {
+  final ServerSocket socket;
+  late final StreamSubscription<Socket> _subscription;
+
+  ProxyListener(this.socket);
+
+  void pause() => _subscription.pause();
+  void resume() => _subscription.resume();
+
+  @override
+  InternetAddress get address => socket.address;
+
+  @override
+  int get port => socket.port;
+
+  @override
+  Future<ServerSocket> close() => socket.close();
+
+  @override
+  StreamSubscription<Socket> listen(void Function(Socket)? onData,
+      {Function? onError, void Function()? onDone, bool? cancelOnError}) {
+    return _subscription = socket.listen(onData,
+        onError: onError, onDone: onDone, cancelOnError: cancelOnError);
   }
 }
 
